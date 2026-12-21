@@ -1,0 +1,69 @@
+# Verifies that CPU renderer changes stay in sync with tools/metal and that
+# bob-metal still builds and runs on Apple Silicon.
+name: metal-ci
+on:
+  push:
+    branches: [main, metal-ci]
+    paths:
+      - "src/**"
+      - "kernel/src/**"
+      - "tools/metal/**"
+      - ".github/workflows/metal-ci.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "kernel/src/**"
+      - "tools/metal/**"
+      - ".github/workflows/metal-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fields:
+    name: Metal field guard (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check CPU-to-Metal field coverage
+        run: python3 tools/metal/check.py --fields
+
+  macos-build:
+    name: Apple Silicon build & Metal probe
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect runner environment
+        run: |
+          uname -a
+          sw_vers
+          which python3 rustc xcrun patch || true
+          python3 --version
+          rustc --version || true
+      - name: Install Rust if missing
+        run: |
+          if ! command -v rustc >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build bob-metal
+        run: python3 tools/metal/build.py
+      - name: Smoke test CLI and CPU path
+        run: |
+          ./target/bob-metal version
+          echo 'b = box(1, 1, 1)' | ./target/bob-metal eval --json - | grep -q '"watertight":true'
+          echo 'b = box(1, 1, 1); render(ground=false, denoise=false)' | ./target/bob-metal render --cpu --size 64x64 --spp 4 - -o /tmp/cpu_smoke.png
+          ls -lh /tmp/cpu_smoke.png
+      - name: Probe Metal GPU availability
+        id: probe
+        run: |
+          if ./target/bob-metal devices; then
+            echo "has_metal=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Metal ray-tracing device on this VM runner (expected on virtualized macOS runners)."
+            echo "has_metal=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run tools/metal/check.py (when Metal GPU is available)
+        if: steps.probe.outputs.has_metal == 'true'
+        run: python3 tools/metal/check.py
